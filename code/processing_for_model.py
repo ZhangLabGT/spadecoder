@@ -286,6 +286,8 @@ def permutation_test_local_geary(kernel_wt, Dsq, X1, X2, nsim=500, pval_cutoff=0
     return obs_C, pvals
     
 
+_PERM_ELEMS_BUDGET = 4e7   # elements of the (perms x src x tgt x neigh) product held at once
+
 def permutation_test_local_geary_fixedbw(kernel_wt, Dsq, X1, X2, nsim=500, pval_cutoff=0.05, seed=0, batch_sz=2):
     # is_same_slice indicates whether we're computing geary C for same or adjacent slices 
     # means we need to set diagonal to 0 during perturbation (as we dont want to perturb the current cell)
@@ -309,12 +311,15 @@ def permutation_test_local_geary_fixedbw(kernel_wt, Dsq, X1, X2, nsim=500, pval_
     gen = torch.Generator(device=device)
     gen.manual_seed(seed)
 
-    # batch permutations 
-    for start in range(0, nsim, batch_sz):
-        end = min(start + batch_sz, nsim)
+    # [preprocessing] the random numbers are drawn exactly as in code/ (chunks of batch_sz from the same generator),
+    # but the permutations are evaluated compute_batch at a time instead of batch_sz (=2) at a time.
+    per_perm = nspots_src * nspots_tgt * max(n_neigh, 1)
+    compute_batch = max(batch_sz, int(_PERM_ELEMS_BUDGET // per_perm) // batch_sz * batch_sz)
+    for start in range(0, nsim, compute_batch):
+        end = min(start + compute_batch, nsim)
+        rand_vals = torch.cat([torch.rand((min(s + batch_sz, end) - s, nspots_src), generator=gen, device=device)
+                               for s in range(start, end, batch_sz)], dim=0)
         batch_n = end - start
-
-        rand_vals = torch.rand((batch_n, nspots_src), generator=gen, device=device)
         perm_ids     = rand_vals.argsort(dim=1) 
 
         Dsq_perm = Dsq[perm_ids] # shape (batch_n, n_src, n_tgt)
@@ -1206,49 +1211,32 @@ def get_fixed_transcrbw(slice_order, slice_list, mode,  fixed_bw=0.01, fixed_nn_
     return kernel_all
 
 
-def impute_slices(Palign,  slice_list, slice_order, num_mid=4, chunk_size = 500, key_name='linear_0'):
-   
-    num_sim  = num_mid + 1 # int((num_mid/2) + 1)
-    in_betweens = (torch.arange(num_sim, device=device,dtype=float)[1:]) # .unsqueeze(-1).unsqueeze(-1).unsqueeze(-1)
+def impute_slices(Palign,  slice_list, slice_order, num_mid=20, chunk_size = 500, key_name='linear_0'):  # num_mid = K, paper default 20
+    """[#3] Closed form of code/processing_for_model.impute_slices:
+    mid_i = sum_src P[src,tgt] (x_src + t_i (x_tgt - x_src)) = (1 - t_i) P^T X_src + t_i colsum(P) * X_tgt,
+    so the two products are computed once per slice pair instead of a src x tgt x genes array per imputed slice.
+    The noise is drawn in the same order and with the same call as before."""
+    num_sim  = num_mid + 1
+    in_betweens = (torch.arange(num_sim, device=device,dtype=float)[1:])
     in_betweens = in_betweens/num_sim
-    # adj_wts_extra = {}
     extra_slices = {}
-
-    #print(in_betweens)
-
     for entry_tgt in range(len(slice_order)):
         tgt_slice = slice_order[entry_tgt]
         X_tgt = torch.tensor(slice_list[entry_tgt].X).to(device)
         nspots_tgt, ngenes = X_tgt.shape
-
         for entry_src in range(len(slice_order)):
-            if entry_src not in [entry_tgt-1, entry_tgt+1]: # src must be 1 above or below tgt 
+            if entry_src not in [entry_tgt-1, entry_tgt+1]:
                 continue
             print(entry_tgt,entry_src)
             src_slice = slice_order[entry_src]
             X_src = torch.tensor(slice_list[entry_src].X).to(device)
-            nspots_src = X_src.shape[0]
-
             if tgt_slice == src_slice:
                 continue
-                
-            Palign_curr = torch.tensor(Palign[(str(src_slice),str(tgt_slice))],device=device).unsqueeze(-1)
-            
+            P = torch.tensor(Palign[(str(src_slice),str(tgt_slice))],device=device)
+            PtX = P.to(torch.float64).T @ X_src.to(torch.float64)                       # n_tgt x genes
+            cX = P.to(torch.float64).sum(dim=0).unsqueeze(1) * X_tgt.to(torch.float64)    # n_tgt x genes
             for i in range(0,num_mid):
-                mid_slice = torch.zeros((nspots_tgt, ngenes),device=device, dtype=X_tgt.dtype)
-                
-                for start in range(0, nspots_src, chunk_size):
-                    end = min(start + chunk_size, nspots_src)
-                    P_chunk     = Palign_curr[start:end, :, :]            # (chunk, n_tgt, 1)
-                    src_chunk   = X_src[start:end, :]            # (chunk, n_genes)
-                    diff_chunk  = X_tgt.unsqueeze(0) - src_chunk.unsqueeze(1) # slice_diff[start:end, :, :]            # (chunk, n_tgt, n_genes)
-                    interp = src_chunk.unsqueeze(1) + in_betweens[i] * diff_chunk # (chunk, 1, n_genes) +  (chunk, n_tgt, n_genes)
-                    weighted = P_chunk * interp # (chunk, n_tgt, 1)  (chunk, n_tgt, n_genes) -> (chunk, n_tgt, n_genes)
-                    mid_slice += weighted.sum(dim=0) 
-
-                noise = torch.normal(mean=0.0, std=0.1, size=mid_slice.shape,device=device, dtype=mid_slice.dtype)    
-
-                
+                mid_slice = ((1 - in_betweens[i]) * PtX + in_betweens[i] * cX).to(X_tgt.dtype)
+                noise = torch.normal(mean=0.0, std=0.1, size=mid_slice.shape,device=device, dtype=mid_slice.dtype)
                 extra_slices[(str(src_slice),str(tgt_slice), str(i))] = mid_slice.add(noise).cpu().numpy()
-                # adj_wts_extra[(str(src_slice),str(tgt_slice), str(i))] = (adj_wts[entry_src,entry_src] + in_betweens[i]*(adj_wts[entry_tgt,entry_src] - adj_wts[entry_src,entry_src])).detach().cpu()
-    return extra_slices# , adj_wts_extra
+    return extra_slices

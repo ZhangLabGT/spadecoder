@@ -31,7 +31,7 @@ par_base = {###########. general path parameters ############################
             #################################################################
             
             ############## 2D kernel parameters ################################
-            'par_lambda':0.1, #2 [0.0, 0.001, 0.01, 0.1, 0.5, 1, 2, 3, 5, 10, 100],
+            'par_lambda':0.0, # paper value (revised version); first preprint used 0.1. # [0.0, 0.001, 0.01, 0.1, 0.5, 1, 2, 3, 5, 10, 100],
             'bandwidth':0.01, #[0.1] # tune  [1, 0.5, 0.1, 0.05, 0.01, 0.005, 0.001, 0.0005, 0.0001, 0.0]
             'nn_only':True, # clipping to neighbors only 
             'n_spatial_neigh':10, #[5,10,15,20] # spatial neighbors within same slice [1, 3, 5, 10, 15, 20, 50, 75, 100]}

@@ -1,6 +1,8 @@
 from .importing_modules import *
+import warnings
 from .processing_for_model import *
 from .post_processing import *
+from .sparse_ops import SparseKernel
 
 device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
 
@@ -20,244 +22,159 @@ def solve_alignment(adata_sp, reference=None, policy='star'):
 
 
 
-def compute_cost_function_ms(V, res1, alpha, tissue_expr, # X1 is a list of slices 
-                          # X2, 
-                          # curr_slice_idx, 
-                          Bf, tissue_kernel, # P, 
-                            # ct_identity, 
-                            lambda_,
-                           # eta1_,  
-                           adj_wt_,ct_props_prior=None):
-    """
-    """
-    
-    res1_softmax = torch.nn.functional.softmax(res1,dim=0)
-    # print("res1_softmax")
-    # print(res1_softmax.shape)
-    # print("cells x ctypes x spots")
-    # why are we applying softmax to columns of res 1 ? -> ct_identity is column normalized i.e. each col sums to 1 
-    # hence since we're keeping res1 close to ct_identity, we need to column normalize this too 
-    
-    ####################### tensorize bv_prod_X1_main #################################
-    # Bf = genes x cells; res1_softmax = cells x ctypes x spots; V = ctypes x spots 
-    # print("Bf")
-    # print(Bf.shape)
-    # print(" genes x cells")
-
-    # print("V")
-    # print(V.shape)
-    # print(" ctypes x spots")
-
-    tmp_prod1 = torch.matmul(Bf, res1_softmax.view(res1_softmax.shape[0], -1))  # torch.einsum('gc,cts->gts', Bf, res1_softmax)
-    # print("tmp_prod1")
-    # print(tmp_prod1.shape)
-    # print("genes, ctypes x spots")
-
-    tmp_prod1 = tmp_prod1.view(Bf.shape[0], res1_softmax.shape[1], res1_softmax.shape[2]) # genes x   ctypes x spots 
-    # print("tmp_prod1")
-    # print(tmp_prod1.shape)
-    # print("genes x ctypes x spots")
-    # # bv_prod_X1_main = torch.einsum('gts,ts->gs', tmp_prod1, torch.nn.functional.softmax(V, dim=0)) 
-    # tmp_prod1 is genes x ctypes x spots; V is ctypes x spots 
-    # print(tmp_prod1.shape, torch.nn.functional.softmax(V, dim=0).unsqueeze(0).shape)
-    # V_mod = torch.nn.functional.softmax(V, dim=0) * ct_props_prior
-    # V_mod = V_mod / V_mod.sum(dim=0, keepdim=True)
-    bv_prod_X1_main = (tmp_prod1*torch.nn.functional.softmax(V, dim=0).unsqueeze(0)).sum(dim=1) # genes x ctypes x spots * 1 x ctypes x spots = genes x ctypes  x spots -> genes x spots
-    # print("bv_prod_X1_main")
-    # print(bv_prod_X1_main.shape)
-    # print("genes x spots")
-
-    # exapnd for use in subtraction
-    bv_prod_X1_main = bv_prod_X1_main.unsqueeze(0).unsqueeze(2)
-    bv_prod_X1_main = bv_prod_X1_main.expand(tissue_expr.shape[0], -1, tissue_expr.shape[2], -1)
-    kernel_tmp = tissue_kernel.unsqueeze(1).expand(-1, tissue_expr.shape[1], -1, -1)
-    bv_prod_X1_main = bv_prod_X1_main * ((kernel_tmp > 0.0).float()) # multiply by binarized kernel
-    # print("bv_prod_X1_main")
-    # print(bv_prod_X1_main.shape)
-    # print("slices x genes x numadpspots x numspots ")
-    # # bv_prod_X1_main: this is slices x genes x numadpspots x numspots 
-    ######################### tensorize bv_prod_X1_main ends ###########################
+def compute_cost_function_ms(V, res1, alpha, tissue_expr, Bf, tissue_kernel, lambda_, adj_wt_,
+                             ct_props_prior=None, per_spot=False, cost_offset=None):
+    """Same cost as code/spadecoder.py.
+    [#5] The 0/1 neighbourhood mask that code/ multiplies into the prediction is dropped: term1 already weights each
+    entry by tissue_kernel (>= 0, 0 exactly where the mask is 0), so cost and gradients are unchanged. The prediction
+    is broadcast instead of expanded, so neither the mask nor the masked slices x genes x neighbours x spots copy is
+    created.
+    per_spot=True returns the per-spot cost (spots,) instead of its mean.
+    cost_offset (spots,): constant added per spot (no gradient). Used for merged imputed slices [#2] so that the cost
+    value - and therefore the early-stopping rule - matches the unmerged cost."""
+    res1_softmax = torch.nn.functional.softmax(res1, dim=0)                       # cells x ctypes x spots
+    tmp_prod1 = torch.matmul(Bf, res1_softmax.view(res1_softmax.shape[0], -1))   # genes x (ctypes*spots)
+    tmp_prod1 = tmp_prod1.view(Bf.shape[0], res1_softmax.shape[1], res1_softmax.shape[2])
+    bv_prod = (tmp_prod1 * torch.nn.functional.softmax(V, dim=0).unsqueeze(0)).sum(dim=1)   # genes x spots
+    pred = torch.clamp(alpha, min=1e-4) * bv_prod.unsqueeze(0).unsqueeze(2)              # 1 x genes x 1 x spots
+    term1 = 0.5 * (adj_wt_ * (tissue_kernel * ((tissue_expr - pred).pow(2).mean(dim=1))).sum(dim=1)).sum(dim=0)
+    l2_term = 0.5 * lambda_ * (V.pow(2).mean(dim=0))
+    cost = term1 + l2_term
+    if cost_offset is not None:
+        cost = cost + cost_offset
+    return cost if per_spot else cost.mean()
 
 
-    # adj_wt_ is slices x 1 
-    # alpha is 1 x 1 x 1 x numspots 
-    # term 1 should be of length "spots"
-    
-    term1 = 0.5* (adj_wt_ * (tissue_kernel * ((tissue_expr - torch.clamp(alpha, min = 1e-4) * bv_prod_X1_main).pow(2).mean(dim=1))).sum(dim=1)).sum(dim=0)
-    # print()
-    # print("term1")
-    # print(term1.shape)
-    # print("numspots")
-    # V = ctypes x spots 
-    # V should be of length spots 
-    l2_term = 0.5 *  lambda_ * (V.pow(2).mean(dim=0)) 
-    # print("l2_term")
-    # print(l2_term.shape)
-    # print("numspots")
-
-    # res1_term -> 0
-    # res1_softmax = cells x ctypes x spots
-    # ct_identity = cells x ctypes x spots
-    # res1_term = 0.5 * eta1_ * ((res1_softmax-ct_identity).pow(2).mean(dim=0).mean(dim=0)) 
-    # print("res1_term")
-    # print(res1_term.shape)
-    # print("numspots")
-
-    # Total cost
-    cost = term1 +  l2_term # + res1_term 
-    # print("cost")
-    # print(cost.sum())
-    # print("1 value")
-    # print(f"{term1.mean().item():.3f}") 
-    # print(f"{l2_term.mean().item():.3f}")
-    # print(f"{res1_term.mean().item():.3f}")
-    # print(term1, l2_term)
-    return cost.mean() # , term1_net,  term1_list, l2_term, res1_term # term2,  , ,  res2_term
+def _gather_neighbours(X, W, cols=None):
+    """[#4] Vectorised version of the per-spot loop in code/spadecoder.py (same output, same neighbour order).
+    X genes x n_adj, W n_adj x n_spots (kernel) -> expr genes x max_neigh x n_spots, kern max_neigh x n_spots.
+    Neighbour j of spot s is the j-th nonzero row of W[:, s] (ascending row index); padding is 0.
+    [sparse] W may be a SparseKernel (already in that order); cols = target spots to gather (None = all)."""
+    if isinstance(W, SparseKernel):
+        idx, val = (W.idx, W.val) if cols is None else (W.idx[:, cols], W.val[:, cols])
+        valid = val != 0
+        expr = torch.where(valid.unsqueeze(0), X[:, idx], torch.zeros((), dtype=X.dtype, device=X.device))
+        return expr, val
+    if cols is not None:
+        W = W[:, cols]
+    mask = W != 0
+    cnt = mask.sum(dim=0)
+    max_neigh = int(cnt.max().item())
+    rank = torch.cumsum(mask.to(torch.int64), dim=0) - 1
+    rows, cols_ = mask.nonzero(as_tuple=True)
+    pos = rank[rows, cols_]
+    idx = torch.zeros((max_neigh, W.shape[1]), dtype=torch.long, device=W.device)
+    kern = torch.zeros((max_neigh, W.shape[1]), dtype=W.dtype, device=W.device)
+    idx[pos, cols_] = rows
+    kern[pos, cols_] = W[rows, cols_]
+    valid = torch.arange(max_neigh, device=W.device).unsqueeze(1) < cnt.unsqueeze(0)
+    expr = torch.where(valid.unsqueeze(0), X[:, idx], torch.zeros((), dtype=X.dtype, device=X.device))
+    return expr, kern
 
 
+def _stack_gathered(X1_list, w_list, cols):
+    """[sparse] tissue_expr / tissue_kernel for the spots in cols only (code_v2 built them for all spots at once).
+    Width = max number of neighbours over ALL spots (as code_v2), dtype of the first slice's kernel (as code_v2)."""
+    gathered = [_gather_neighbours(X, W, cols) for X, W in zip(X1_list, w_list)]
+    numgenes, n = X1_list[0].shape[0], gathered[0][1].shape[1]
+    width = max(_max_neigh(W) for W in w_list)
+    tissue_expr = torch.zeros((len(gathered), numgenes, width, n), dtype=gathered[0][0].dtype, device=gathered[0][0].device)
+    tissue_kernel = torch.zeros((len(gathered), width, n), dtype=gathered[0][1].dtype, device=gathered[0][1].device)
+    for i, (e, k) in enumerate(gathered):
+        tissue_expr[i, :, :e.shape[1], :] = e
+        tissue_kernel[i, :k.shape[0], :] = k
+    return tissue_expr, tissue_kernel
 
-def run_adam_softmax_optimization_ms(Bf,  X1_list, # curr_slice_idx, # X2,  
-                                  w_list, #P, 
-                                  ct_identity, adj_wt_, res1_init, # ,alpha_init, # res2_init,
-                                  V_init,
-                       lambda_, eta1_, 
-                        max_iter_adam=500,#  Nimp=3,
-                        par_lr_adam=1e-2, batch_sz=500,
-                         cell_mode='sc',ct_props_prior=None ):
 
+def _max_neigh(W):
+    if isinstance(W, SparseKernel):
+        return int((W.val != 0).sum(dim=0).max().item())
+    return int((W != 0).sum(dim=0).max().item())
+
+
+def run_adam_softmax_optimization_ms(Bf, X1_list, w_list, ct_identity, adj_wt_, res1_init, V_init,
+                                     lambda_, eta1_, max_iter_adam=500, par_lr_adam=1e-2, batch_sz=500,
+                                     cell_mode='sc', ct_props_prior=None, gpu_batch=None, cost_offset=None,
+                                     early_stop=False):
+    """Same optimisation as code/spadecoder.py.
+    batch_sz  : convergence unit, as before - spots are fitted in groups of batch_sz and a group stops when the mean
+                cost of the group changes by < 1e-4 between iterations.
+    gpu_batch : [#1] number of spots optimised together on the GPU (a multiple of batch_sz). Every spot has its own
+                parameters and cost, each group keeps its own stopping rule (a stopped group is frozen at the values
+                it had when it stopped), and the gradient of each spot is the same as when its group is fitted alone,
+                so gpu_batch only changes speed (up to float rounding). None = batch_sz = the original behaviour."""
     numspots = w_list[0].shape[1]
-    # print(numspots)
-
     numgenes = X1_list[0].shape[0]
 
-    output_slices = []
-    kernel_slices = []
-    # kernel_binarized = []
-
-    ######################## tensorize #############################
-    for slice_num in range(len(X1_list)):
-        max_neigh = (w_list[slice_num] != 0).sum(axis=0).max().item() # max size for padding
-        # print(max_neigh)
-        # define output tensors 
-        # numspots is number of spots in current slice
-        output_tensor = torch.full((numgenes, max_neigh, numspots), 0.0, dtype=X1_list[slice_num].dtype, device=X1_list[slice_num].device)
-        kernel_tensor = torch.full((max_neigh, numspots), 0.0, dtype=w_list[slice_num].dtype, device=w_list[slice_num].device)
-        # kernel_binarized = torch.full((max_neigh, numspots), 0.0, dtype=w_list[slice_num].dtype, device=w_list[slice_num].device)
-        # print(output_tensor.shape)
-        # print(kernel_tensor.shape)
-        for col_idx in range(numspots):
-            batch_id = (w_list[slice_num][:,col_idx] != 0).squeeze() # need the : so col_idx denotes columns ( tested this )
-            extracted_kernel = w_list[slice_num][batch_id,col_idx]
-            # extracted_kernelbin =  (extracted_kernel > 0.0).float() * 1
-            extracted_values = X1_list[slice_num][:, batch_id]
-            # Store extracted values in the output tensor
-            output_tensor[:, :extracted_values.shape[1], col_idx] = extracted_values
-            kernel_tensor[:extracted_kernel.shape[0], col_idx] = extracted_kernel
-
-            # print(output_tensor.shape, kernel_tensor.shape) 
-            # kernel_binarized[:extracted_kernelbin.shape[0], col_idx] = extracted_kernelbin
-
-        output_slices.append(output_tensor)
-        kernel_slices.append(kernel_tensor)
-        # kernel_binarized.append(kernel_binarized)
-
-    # now convert to padded 4D slice tensor
-    max_adjspots = max(mat.shape[1] for mat in output_slices) 
-    tissue_expr = torch.full((len(output_slices), numgenes, max_adjspots, numspots), fill_value=0.0, dtype=output_slices[0].dtype,device=output_slices[0].device)
-    tissue_kernel = torch.full((len(kernel_slices), max_adjspots, numspots), fill_value=0.0, dtype=kernel_slices[0].dtype,device=kernel_slices[0].device)
-    # tissue_kernel_bin = 
-
-    for i, mat in enumerate(output_slices):
-        ngenes_curr, nadj_spots, ncurrspots = mat.shape
-        tissue_expr[i, :, :nadj_spots, :] = mat
-        tissue_kernel[i, :nadj_spots, :] = kernel_slices[i]
-
-    # for memory issues - didnt help
-    del output_slices, kernel_slices
-    # torch.cuda.empty_cache()
-    # print(torch.cuda.memory_summary(device=None, abbreviated=False))
+    ######################## [sparse] neighbours are gathered per GPU batch (below) #####
+    # max_neigh is fixed over all spots so every batch has the padded width code_v2 used (same summation)
     ######################## tensorization ends ####################
 
-    # process spots in batches 
-    V_batch_list = []
-    alpha_batch_list = []
-    res1_batch_list = []
+    stop_group = batch_sz
+    if gpu_batch is None:
+        gpu_batch = batch_sz
+    gpu_batch = max(stop_group, (int(gpu_batch) // stop_group) * stop_group)
 
-    for start in range(0, numspots, batch_sz):
-        end = min(start + batch_sz, numspots)
-        bs  = end - start
-
-        V_batch = V_init[:, start:end].clone().requires_grad_(True).to(device) # shape is ctypes x spots 
-        # res1_batch = res1_init[:, :, start:end].clone().requires_grad_(True).to(device)  # shape should be cells x celltypes x spots  
-        # tissue_expr.shape[0]
-        alpha_batch = torch.ones(1, 1, 1, bs, requires_grad=True, device=device) # shape is 1 x 1 x 1 x spots 
-        expr_batch  = tissue_expr[:, :, :, start:end]
-        kern_batch  = tissue_kernel[:, :,   start:end]
-        ct_props_prior_batch = ct_props_prior[:,start:end]
-        # scaler = torch.cuda.amp.GradScaler() # added for memory
-
-        # I want each spot to function as a separate sample 
+    V_batch_list, alpha_batch_list, res1_batch_list = [], [], []
+    for start in range(0, numspots, gpu_batch):
+        end = min(start + gpu_batch, numspots)
+        bs = end - start
+        V_batch = V_init[:, start:end].clone().requires_grad_(True).to(device)
+        alpha_batch = torch.ones(1, 1, 1, bs, requires_grad=True, device=device)
+        expr_batch, kern_batch = _stack_gathered(X1_list, w_list, torch.arange(start, end, device=device))
+        ct_props_prior_batch = ct_props_prior[:, start:end]
+        off_batch = None if cost_offset is None else cost_offset[start:end]
         if cell_mode == 'sc':
-            res1_batch = res1_init[:, :, start:end].clone().requires_grad_(True).to(device)  # shape should be cells x celltypes x spots  
-            optimizer = torch.optim.Adam([V_batch, res1_batch, alpha_batch], lr=par_lr_adam)
+            res1_batch = res1_init[:, :, start:end].clone().requires_grad_(True).to(device)
+            params = [V_batch, res1_batch, alpha_batch]
         elif cell_mode == 'cluster':
-            res1_batch = res1_init[:, :, start:end].clone().to(device)  # shape should be cells x celltypes x spots  
-            optimizer = torch.optim.Adam([V_batch,  alpha_batch], lr=par_lr_adam)
+            res1_batch = res1_init[:, :, start:end].clone().to(device)
+            params = [V_batch, alpha_batch]
         else:
             print(cell_mode + " cell mode not found")
             sys.exit()
-        prev_cost = torch.tensor(float("inf"), device=device)
+        optimizer = torch.optim.Adam(params, lr=par_lr_adam)
+
+        grp = torch.arange(bs, device=device) // stop_group               # group of each spot
+        ngrp = int(grp[-1].item()) + 1
+        gsize = torch.bincount(grp, minlength=ngrp).to(torch.float32)
+        active = torch.ones(ngrp, dtype=torch.bool, device=device)
+        prev_cost = torch.full((ngrp,), float("inf"), device=device)
+        keep = [p.detach().clone() for p in params]                       # values of stopped groups
 
         for iteration in range(max_iter_adam):
-            
             optimizer.zero_grad()
-            
-            ############### cost function call ##################
-            cost  = compute_cost_function_ms(V_batch, res1_batch, alpha_batch, 
-                                             expr_batch,  Bf, kern_batch, # ct_identity, 
-                                             lambda_,# eta1_,
-                                            adj_wt_=adj_wt_,ct_props_prior=ct_props_prior_batch)
-            # print(cost, iteration)
-            # with checkpoint ( for memory issues at backward - didnt help ) 
-            # with torch.cuda.amp.autocast():
-            #     cost = checkpoint(
-            #         compute_cost_function_ms,
-            #         V_batch, res1_batch, alpha_batch,
-            #         expr_batch, Bf, kern_batch,
-            #         # ct_identity, 
-            #         lambda_, 
-            #         # eta1_, 
-            #         adj_wt_
-            #     )
-            # scaler.scale(cost).backward()
-            # scaler.step(optimizer)
-            # scaler.update()
-            #################################################                                                                
-            cost.backward()
+            cost_spot = compute_cost_function_ms(V_batch, res1_batch, alpha_batch, expr_batch, Bf, kern_batch,
+                                                 lambda_, adj_wt_=adj_wt_, ct_props_prior=ct_props_prior_batch,
+                                                 per_spot=True, cost_offset=off_batch)
+            cost_grp = torch.zeros(ngrp, dtype=cost_spot.dtype, device=device).index_add_(0, grp, cost_spot) / gsize
+            cost_grp[active].sum().backward()
             optimizer.step()
-
-            # Stopping criterion
-            if ((iteration >= 2) and (torch.abs(prev_cost - cost) < 1e-4)):
+            with torch.no_grad():
+                stopped_spots = ~active[grp]
+                if stopped_spots.any():                                   # undo the step for stopped groups
+                    for p, k in zip(params, keep):
+                        p[..., stopped_spots] = k[..., stopped_spots]
+                c = cost_grp.detach()
+                if early_stop and iteration >= 2:
+                    newly = active & (torch.abs(prev_cost - c) < 1e-4)
+                    if newly.any():
+                        ns = newly[grp]
+                        for p, k in zip(params, keep):
+                            k[..., ns] = p[..., ns]
+                        active &= ~newly
+                prev_cost = c.clone()
+            if not active.any():
                 break
-            prev_cost = cost.detach().clone()
 
-        # V_mod = torch.nn.functional.softmax(V_batch, dim=0) * ct_props_prior_batch    
-        # V_mod = V_mod / V_mod.sum(dim=0, keepdim=True)
         V_batch_list.append(torch.nn.functional.softmax(V_batch, dim=0).detach())
-        alpha_batch_list.extend(alpha_batch.squeeze().detach().cpu().numpy().tolist())
-        res1_batch_list.append(torch.nn.functional.softmax(res1_batch,dim=0).detach())
-    
-    V_full = torch.cat(V_batch_list, dim=1)    
-    # alpha_full = torch.cat(alpha_batch_list, dim=1)
+        alpha_batch_list.extend(alpha_batch.reshape(-1).detach().cpu().numpy().tolist())
+        res1_batch_list.append(torch.nn.functional.softmax(res1_batch, dim=0).detach())
+
+    V_full = torch.cat(V_batch_list, dim=1)
     res1_full = torch.cat(res1_batch_list, dim=2)
     del res1_batch_list
- 
-    # apply softmax 
-    # V = torch.nn.functional.softmax(V_full, dim=0) # without dim=0, the outputs was all 1s
-    # res1_full = torch.nn.functional.softmax(res1_full,dim=0)
-    # cell_wts = res1 @ V
-    # print(torch.cuda.memory_summary(device=None, abbreviated=False))
-    return V_full.detach().cpu().numpy(), res1_full.detach().cpu().numpy(), alpha_batch_list # alpha_full.detach().cpu().numpy() # , cell_wts.detach().cpu().numpy() #, res1.detach().cpu().numpy(), alpha.detach().cpu().numpy(), all_debug_vars 
+    return V_full.detach().cpu().numpy(), res1_full.detach().cpu().numpy(), alpha_batch_list
 
 
 
@@ -268,24 +185,27 @@ def spadecoder_slice_wrapper_ms(adata_ip, # this is a list
                                 min_wt=0.0001,
                                 renorm=True,
                                 bandwidth=0.01,
-                                recompute=True,par_lambda=0.001, 
+                                recompute=True,par_lambda=0.0, 
                                 par_eta1=10.0,
                                 max_iter_adam=500,
-                                n_spatial_neigh=15,nn_only=True,
+                                n_spatial_neigh=10,nn_only=True,
                                 weight_spatial=1.0,
                                 adj_wt=None,
                                 ct_props=None,
                                 par_lr_adam=0.01,
                                 adata_bulk_init=None, 
-                                kernel3d_bw_slices=100, # keep_top_align=1,# ap=None,
+                                kernel3d_bw_slices=8, # keep_top_align=1,# ap=None,
                                 # res1_init = None, alpha_init = None,
-                                gt_align=True,
+                                gt_align=False,
                                 Palign_ip = None, # this is alignment distance NOT alignment probability 
                                 kernel_ip = None,
                                 adj_wts = None,
                                 kernel_wt_list = None,
-                                batch_sz=500,
-                                cell_mode='sc'):
+                                batch_sz=2,
+                                cell_mode='sc',
+                                gpu_batch=None,
+                                early_stop=False,
+                                sc_log_init=True):
 
     # gt_align: If true, ground truth alignment is used. If False, alignment is computed using moscot
     # ensure same genes in ST, scRNA
@@ -319,6 +239,17 @@ def spadecoder_slice_wrapper_ms(adata_ip, # this is a list
     #######################################################################################
 
     num_curr_slices = len(adata_ip)
+    # Defaults (2026-12-22) = the values used in the paper: par_lambda 0, kernel3d_bw_slices 8, gt_align False (moscot),
+    # n_spatial_neigh 10, batch_sz 2, 500 iterations, log init. The paper's kernels are the LSTA (variabletranscr) kernels
+    # from sparse_ops.get_variabletranscr_bw_sparse, passed in kernel_wt_list; without them this function would fall back
+    # to a fixed Gaussian kernel, which is not the paper's model.
+    if kernel_wt_list is None:
+        if num_curr_slices > 1:
+            raise ValueError('kernel_wt_list is required for multi-slice fits: build the LSTA kernels with '
+                             'sparse_ops.get_variabletranscr_bw_sparse (the paper\'s model); the built-in fallback is a '
+                             'fixed Gaussian kernel.')
+        warnings.warn('kernel_wt_list not given: using a fixed Gaussian spatial kernel, not the LSTA (variabletranscr) '
+                      'kernel used in the paper (sparse_ops.get_variabletranscr_bw_sparse).')
 
     ###############################  calculate 3D weights ###########################################
     if adj_wts is None:
@@ -427,6 +358,11 @@ def spadecoder_slice_wrapper_ms(adata_ip, # this is a list
                 # print( V_init.shape)
     else:
         V_init = torch.tensor(adata_bulk_init.loc[all_ctypes,:].values,dtype=torch.float32,requires_grad=False,device=device)
+        if sc_log_init:
+            # [v2] adata_bulk_init holds PROPORTIONS (softmax output of the cluster fit). V is a logit, so start from
+            # log(proportions): softmax(V_init) then equals the cluster result. code/ used the proportions directly as
+            # logits, which after softmax is almost uniform.
+            V_init = torch.log(torch.clamp(V_init, min=1e-6))
         # print("adata_bulk_init not None, ")
         # print(V_init.shape)
     # ctypes x spots 
@@ -437,9 +373,25 @@ def spadecoder_slice_wrapper_ms(adata_ip, # this is a list
     ############## initialize residual #####################
     # initlaize same as ct-identity so close to softmax is close to ctype 
     # res1_init = torch.log(ct_identity) # this gets to infiniy but with the softmax, it's fine
-    res1_init = torch.log(ct_identity)   # Shape: (cells , celltypes x numspots)
+    # [sparse] log of the (cells x ctypes) matrix, expanded as a view: only each GPU batch is materialised
+    res1_init = torch.log(ct_identity[:, :, :1]).expand(-1, -1, numspots)   # Shape: (cells , celltypes x numspots)
     #########################################################
     
+
+    ############## [#2] constant for merged imputed slices #####################
+    # A merged slice (see merge_imputed_slices) carries layers['merge_sq'] = weighted mean of x^2 over the slices it
+    # replaces; X is their weighted mean. sum_i w_i (x_i - q)^2 = W (xbar - q)^2 + W (mean(x^2) - xbar^2), so adding
+    # 0.5 * W * mean_genes(merge_sq - xbar^2) per spot gives exactly the unmerged cost value.
+    cost_offset = None
+    for entry in range(num_curr_slices):
+        if 'merge_sq' in adata_ip[entry].layers:
+            xb = np.asarray(adata_ip[entry].X, dtype=np.float64)
+            sq = np.asarray(adata_ip[entry].layers['merge_sq'], dtype=np.float64)
+            off = 0.5 * float(adj_wts[entry, 0]) * (sq - xb ** 2).mean(axis=1)           # per spot
+            cost_offset = off if cost_offset is None else cost_offset + off
+    if cost_offset is not None:
+        cost_offset = torch.tensor(cost_offset, dtype=torch.float32, device=device)
+    #########################################################
 
     deconv_op, res1_full, alpha_full = run_adam_softmax_optimization_ms(Bscrna, X1_list, # curr_slice_idx,
                                                  kernel_wt_list, ct_identity, adj_wts,
@@ -448,13 +400,31 @@ def spadecoder_slice_wrapper_ms(adata_ip, # this is a list
                                                  lambda_=par_lambda,
                                                  eta1_=par_eta1,
                                                  max_iter_adam=max_iter_adam,
-                                                 par_lr_adam=par_lr_adam, batch_sz=batch_sz,cell_mode=cell_mode,
+                                                 par_lr_adam=par_lr_adam, batch_sz=batch_sz,cell_mode=cell_mode, gpu_batch=gpu_batch, cost_offset=cost_offset, early_stop=early_stop,
                                                  ct_props_prior=ct_props_prior)
     
     
     deconv_op = pd.DataFrame(deconv_op, index=all_ctypes, columns=adata_ip[curr_slice_idx].obs.index)    
     return deconv_op, res1_full, alpha_full # , cell_wts # , res1_1, alpha, debug_vars1
 
+
+
+def merge_imputed_slices(adata_tgt, X_list, wts):
+    """[#2] Replace imputed slices (kernel = identity, i.e. each spot matched only to itself) by one slice.
+    X_list: spots x genes arrays, wts: their (normalised) 3D weights. Returns (AnnData, W): X = weighted mean,
+    layers['merge_sq'] = weighted mean of X^2 (for the cost constant), W = sum of weights (the merged slice's weight).
+    sum_i w_i (x_i - q)^2 = W (xbar - q)^2 + const, so the fit is unchanged."""
+    wts = np.asarray(wts, dtype=np.float64)
+    W = wts.sum()
+    acc = np.zeros(X_list[0].shape, dtype=np.float64); acc2 = np.zeros_like(acc)
+    for w, X in zip(wts, X_list):
+        X = np.asarray(X, dtype=np.float64)
+        acc += w * X; acc2 += w * X * X
+    ad = anndata.AnnData(X=(acc / W).astype(np.float32), obs=adata_tgt.obs.copy(), var=adata_tgt.var.copy())
+    for key in adata_tgt.obsm.keys():
+        ad.obsm[key] = adata_tgt.obsm[key].copy()
+    ad.layers['merge_sq'] = acc2 / W
+    return ad, W
 
 
 def keep_top_n_per_column(matrix, keep_top):
